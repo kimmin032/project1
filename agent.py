@@ -6,7 +6,7 @@ observation의 구성은 test_agent.py의 설명과 observe()를 참고한다.
 import json
 import math
 
-from stats import A_WINS, UNKNOWN, compare, min_sample_size
+from stats import A_WINS, B_WINS, UNKNOWN, compare, min_sample_size
 
 CONTINUE = "계속"
 DECLARE = "우승 선언"
@@ -64,6 +64,27 @@ def _rejection(winner, observation):
     if winner != ("A" if verdict == A_WINS else "B"):
         return "지고 있는 안 선언"
     return None
+
+
+def rule_based_action(observation):
+    """AI 없이 행동 하나를 고른다. check_action이 받는 JSON과 같은 키의 dict를 돌려준다.
+
+    예산과 최대 라운드는 보지 않는다. 중단은 check_action의 6번, 7번 줄이 맡는다.
+    """
+    baseline, mde = observation["baseline"], observation["mde"]
+    shown = (observation["impressions_a"], observation["impressions_b"])
+
+    # compare는 노출이 0이면 오류를 내므로 표본 부족을 먼저 확인한다
+    if min(shown) < min_sample_size(baseline, mde):
+        return {"action": CONTINUE, "reason": "규칙: 최소 표본이 모자라 데이터를 더 모은다"}
+
+    verdict = compare(shown[0], observation["clicks_a"], shown[1], observation["clicks_b"],
+                      baseline, mde)["verdict"]
+    if verdict == B_WINS:
+        return {"action": DECLARE, "winner": "B", "reason": "규칙: 표본을 채웠고 B가 낫다"}
+    if verdict == A_WINS:
+        return {"action": DECLARE, "winner": "A", "reason": "규칙: 표본을 채웠고 A가 낫다"}
+    return {"action": CONTINUE, "reason": "규칙: 표본은 찼지만 아직 모른다"}
 
 
 # 안전 규칙 (번호는 notes.md 표의 줄 번호)

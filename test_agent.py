@@ -15,6 +15,7 @@ import json
 
 import pytest
 
+import agent
 from agent import check_action
 from stats import compare, min_sample_size
 
@@ -267,3 +268,88 @@ def test_reason_length_boundary(length, expected):
     out = check_action(answer("계속", reason="가" * length), observe())
 
     assert out["reason"] == "가" * expected
+
+
+# ── rule_based_action(observation): AI 없이 if문으로 행동 하나를 고른다 ──
+# 반환값은 check_action이 받는 JSON과 같은 키의 dict다 (json.dumps 하면 그대로 action이 된다).
+# agent.rule_based_action으로 부르므로, 구현 전에도 위의 check_action 테스트는 실행된다.
+
+def rule_of(**changes):
+    """rule_action 없이 observation을 만들어 규칙 기반 행동을 고른다."""
+    observation = observe(**changes)
+    del observation["rule_action"]  # 규칙 기반 함수는 이 값에 기대지 않아야 한다
+    return agent.rule_based_action(observation)
+
+
+def assert_rule_shape(out, keys):
+    """키 구성이 맞고, 이유가 비어 있지 않으며 100자를 넘지 않는지 확인한다."""
+    assert set(out) == keys
+    assert isinstance(out["reason"], str)
+    assert 0 < len(out["reason"]) <= 100
+
+
+# 규칙 1: 표본이 모자라면 계속한다
+@pytest.mark.parametrize("changes", [
+    # p값은 낮지만 두 안 모두 표본이 모자란다
+    {"impressions_a": 10000, "clicks_a": 200, "impressions_b": 10000, "clicks_b": 250},
+    {"impressions_a": MIN_N - 1},  # A만 딱 1회 모자란다
+    {"impressions_b": MIN_N - 1},  # B만 딱 1회 모자란다
+    # 아직 노출이 없는 첫 라운드: compare는 오류를 내므로 부르기 전에 걸러야 한다
+    {"impressions_a": 0, "clicks_a": 0, "impressions_b": 0, "clicks_b": 0},
+])
+def test_rule_continues_below_min_sample(changes):
+    out = rule_of(**changes)
+
+    assert_rule_shape(out, {"action", "reason"})
+    assert out["action"] == "계속"
+
+
+# 규칙 2: compare가 "B가 낫다" / "A가 낫다"면 그 안을 우승 선언한다
+@pytest.mark.parametrize("clicks_a, clicks_b, verdict, winner", [
+    (276, 345, "B가 낫다", "B"),
+    (345, 276, "A가 낫다", "A"),
+])
+def test_rule_declares_better_side(clicks_a, clicks_b, verdict, winner):
+    assert stats_of(observe(clicks_a=clicks_a, clicks_b=clicks_b))["verdict"] == verdict
+
+    out = rule_of(clicks_a=clicks_a, clicks_b=clicks_b)
+
+    assert_rule_shape(out, {"action", "winner", "reason"})
+    assert out["action"] == "우승 선언"
+    assert out["winner"] == winner
+
+
+# 규칙 3: 표본은 찼는데 "아직 모른다"면 계속한다
+def test_rule_continues_when_stats_unknown():
+    assert stats_of(observe(clicks_b=290))["verdict"] == "아직 모른다"
+
+    out = rule_of(clicks_b=290)
+
+    assert_rule_shape(out, {"action", "reason"})
+    assert out["action"] == "계속"
+
+
+# 반환 모양: 규칙 기반 행동을 JSON으로 바꿔 check_action에 넣으면 그대로 통과한다
+@pytest.mark.parametrize("changes", [
+    {},                              # 우승 선언
+    {"clicks_b": 290},               # 계속 (아직 모른다)
+    {"impressions_a": MIN_N - 1},    # 계속 (표본 부족)
+])
+def test_rule_action_passes_check_action(changes):
+    chosen = rule_of(**changes)
+
+    out = check_action(json.dumps(chosen, ensure_ascii=False), observe(**changes))
+
+    assert out == {**chosen, "log": None}
+
+
+# 예산·라운드는 위 세 규칙에 없으므로 규칙 함수는 "계속"을 고르고, 중단은 check_action이 맡는다
+@pytest.mark.parametrize("stop", [{"budget_left": 0}, {"round": 10}])
+def test_rule_leaves_stopping_to_check_action(stop):
+    chosen = rule_of(clicks_b=290, **stop)
+    assert chosen["action"] == "계속"
+
+    out = check_action(json.dumps(chosen, ensure_ascii=False), observe(clicks_b=290, **stop))
+
+    assert out["action"] == "우승 선언"
+    assert out["winner"] == "B"
