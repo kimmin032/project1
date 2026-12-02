@@ -496,7 +496,10 @@ def test_ai_unusable_answer_falls_back_to_rule(fake_ai, reply, cause):
 
     out = agent.ai_action(observation)
 
-    assert out == fallback_of(observation, cause)
+    expected = fallback_of(observation, cause)
+    if reply and reply.startswith("{"):  # AI가 JSON 객체에 이유를 적어 보낸 경우
+        expected["ai_reason"] = "테스트 이유"
+    assert out == expected
 
 
 # AI 호출이 실패하면 예외를 밖으로 내보내지 않고 규칙 기반 행동을 쓴다. 다시 부르지는 않는다
@@ -635,3 +638,131 @@ def test_prompt_hides_rule_action():
     system, user = prompts.build_agent_prompt(observation)
 
     assert "비밀 규칙 이유" not in system + user
+
+
+# ── 코드가 행동을 바꾼 경우의 이유 ──
+# reason은 코드의 설명으로 바꾸고, AI의 원래 이유는 ai_reason에 남긴다.
+# 바꾸지 않았으면 reason은 AI의 것 그대로이고 ai_reason 키는 없다.
+
+AI_REASON = "B를 선택합니다"
+
+
+# 1·2·9번 줄: 우승 선언을 거절한 경우
+@pytest.mark.parametrize("changes, winner, log", [
+    ({"impressions_a": MIN_N - 1}, "B", "최소 표본 미달"),
+    ({"clicks_b": 290}, "B", "통계적 차이 없음"),
+    ({}, "A", "지고 있는 안 선언"),
+])
+def test_rejected_declaration_gets_code_reason(changes, winner, log):
+    out = check_action(answer("우승 선언", winner=winner, reason=AI_REASON), observe(**changes))
+
+    assert out["action"] == "계속"
+    assert log in out["reason"]
+    assert AI_REASON not in out["reason"]
+    assert out["ai_reason"] == AI_REASON
+
+
+# 3번 줄: 할인 값을 바꾼 경우. 이유에 요청 값과 바꾼 값을 적는다
+def test_snapped_discount_gets_code_reason():
+    out = check_action(answer("할인", discount=35, reason=AI_REASON), observe())
+
+    assert "허용 밖 할인" in out["reason"]
+    assert "35" in out["reason"] and "20" in out["reason"]
+    assert out["ai_reason"] == AI_REASON
+
+
+# 6·7번 줄: 계속이나 할인을 막고 1등을 선언한 경우
+@pytest.mark.parametrize("changes, log", [
+    ({"budget_left": 0}, "예산 부족"),
+    ({"round": 10}, "최대 라운드 도달"),
+])
+@pytest.mark.parametrize("raw", [
+    answer("계속", reason=AI_REASON),
+    answer("할인", discount=10, reason=AI_REASON),
+])
+def test_forced_declaration_gets_code_reason(raw, changes, log):
+    out = check_action(raw, observe(**changes))
+
+    assert log in out["reason"]
+    assert "B" in out["reason"]  # 선언한 안
+    assert AI_REASON not in out["reason"]
+    assert out["ai_reason"] == AI_REASON
+
+
+# 거절한 뒤 강제 선언: 최종 행동이 AI와 같아도 이유에 두 원인을 모두 적는다
+def test_rejected_then_forced_reason_has_both_causes():
+    out = check_action(answer("우승 선언", winner="B", reason=AI_REASON),
+                       observe(clicks_b=290, budget_left=0))
+
+    assert out["action"] == "우승 선언"
+    assert out["winner"] == "B"
+    assert "통계적 차이 없음" in out["reason"]
+    assert "예산 부족" in out["reason"]
+    assert out["ai_reason"] == AI_REASON
+
+
+# 4·5번 줄: 대체한 경우 reason은 규칙의 설명이고, AI가 적은 이유는 ai_reason에 남는다
+@pytest.mark.parametrize("raw", [
+    answer("광고 끄기", reason=AI_REASON),
+    answer("우승 선언", reason=AI_REASON),  # winner가 없다
+])
+def test_replaced_action_keeps_ai_reason(raw):
+    observation = observe()
+
+    out = check_action(raw, observation)
+
+    assert out["reason"] == observation["rule_action"]["reason"]
+    assert out["ai_reason"] == AI_REASON
+
+
+# 대체한 규칙 행동까지 바꾼 경우에도 ai_reason은 AI의 이유다
+def test_replaced_then_forced_reason():
+    out = check_action(answer("광고 끄기", reason=AI_REASON), observe(budget_left=0))
+
+    assert "예산 부족" in out["reason"]
+    assert out["ai_reason"] == AI_REASON
+
+
+# AI의 이유가 없으면(JSON 아님, 이유 누락) ai_reason 키를 만들지 않는다
+@pytest.mark.parametrize("raw", [
+    "JSON이 아닌 답",
+    '{"action": "우승 선언", "winner": "A"}',
+    '{"action": "광고 끄기", "reason": null}',
+])
+def test_no_ai_reason_when_ai_gave_none(raw):
+    out = check_action(raw, observe())
+
+    assert "ai_reason" not in out
+
+
+# 행동을 바꾸지 않았으면 ai_reason이 없다. 이유를 자르기만 한 것(8번 줄)도 마찬가지다
+@pytest.mark.parametrize("raw", [
+    answer("계속", reason=AI_REASON),
+    answer("할인", discount=10, reason=AI_REASON),
+    answer("우승 선언", winner="B", reason=AI_REASON),
+    answer("계속", reason="가" * 300),
+])
+def test_unchanged_action_has_no_ai_reason(raw):
+    out = check_action(raw, observe())
+
+    assert out["reason"] == json.loads(raw)["reason"][:100]
+    assert "ai_reason" not in out
+
+
+# 8번 줄: ai_reason도 100자에서 자른다
+def test_ai_reason_is_truncated():
+    out = check_action(answer("우승 선언", winner="A", reason="가" * 300), observe())
+
+    assert out["ai_reason"] == "가" * 100
+    assert len(out["reason"]) <= 100
+
+
+# ai_action의 결과에도 똑같이 적용된다
+def test_ai_action_keeps_ai_reason(fake_ai):
+    fake_ai.reply = "```json\n" + answer("우승 선언", winner="A", reason=AI_REASON) + "\n```"
+
+    out = agent.ai_action(observe())
+
+    assert "지고 있는 안 선언" in out["reason"]
+    assert out["ai_reason"] == AI_REASON
+

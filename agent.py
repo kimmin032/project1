@@ -105,11 +105,17 @@ def rule_based_action(observation):
 #  8번 줄: 이유가 너무 김 → 100자에서 자름
 #  9번 줄: 클릭률이 낮은 안을 우승 선언 → 거절하고 계속, 기록 "지고 있는 안 선언"
 def check_action(action, observation):
-    """AI의 답(문자열)을 검사해서 실제로 실행할 행동(dict)을 돌려준다. log는 통과면 None."""
+    """AI의 답(문자열)을 검사해서 실제로 실행할 행동(dict)을 돌려준다. log는 통과면 None.
+
+    코드가 행동을 바꾸면 reason은 코드(또는 대신 쓴 규칙)의 설명이 되고,
+    AI가 적은 이유가 있으면 ai_reason에 남는다. 바꾸지 않았으면 ai_reason 키는 없다.
+    """
     logs = []
+    explanations = []  # 코드가 행동을 바꾼 설명
 
     # 4번, 5번 줄 (필요한 값이 빠졌거나 틀린 답도 같이 대체한다)
     chosen = _parse(action)
+    ai_reason = str(chosen.get("reason") or "") if chosen else ""
     if chosen is None or not _is_usable(chosen):
         chosen = observation["rule_action"]
         logs.append(REPLACED)
@@ -123,6 +129,7 @@ def check_action(action, observation):
         if rejected:
             out["action"] = CONTINUE
             logs.append(rejected)
+            explanations.append(f"{rejected}: 우승 선언을 거절함")
         else:
             out["winner"] = chosen["winner"]
     elif name == DISCOUNT:
@@ -130,6 +137,7 @@ def check_action(action, observation):
         out["discount"] = min(DISCOUNT_STEPS, key=lambda step: abs(step - chosen["discount"]))
         if out["discount"] != chosen["discount"]:
             logs.append("허용 밖 할인")
+            explanations.append(f"허용 밖 할인: {chosen['discount']}%를 {out['discount']}%로 바꿈")
 
     # 6번, 7번 줄: 할인이거나, 거절·대체되어 "계속"이 된 경우에도 더 진행할 수 없으면 멈춘다.
     # 강제 선언이므로 1번, 2번, 9번 줄의 검사는 하지 않는다.
@@ -144,6 +152,13 @@ def check_action(action, observation):
             out.pop("discount", None)
             out["winner"] = _leader(observation)
             logs.append(stop)
+            explanations.append(f"{stop}: 멈추고 현재 1등 {out['winner']}를 선언함")
+
+    # 행동을 바꿨으면 이유도 바꾼다. 대체만 한 경우에는 규칙의 설명이 그대로 남는다.
+    if explanations:
+        out["reason"] = ", ".join(explanations)
+    if logs and ai_reason:
+        out["ai_reason"] = ai_reason[:MAX_REASON_LENGTH]
 
     # 8번 줄
     out["reason"] = out["reason"][:MAX_REASON_LENGTH]
