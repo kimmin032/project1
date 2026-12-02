@@ -16,7 +16,10 @@ import json
 import pytest
 
 import agent
+import llm_client
+import prompts
 from agent import check_action
+from llm_client import LLMError
 from stats import compare, min_sample_size
 
 BASELINE = 0.02
@@ -353,3 +356,282 @@ def test_rule_leaves_stopping_to_check_action(stop):
 
     assert out["action"] == "우승 선언"
     assert out["winner"] == "B"
+
+
+# ── ai_action(observation): AI에게 행동을 묻고, 답을 check_action으로 검사한다 ──
+# 진짜 AI는 부르지 않는다. agent.ask_llm을 가짜로 바꾸고, 네트워크 호출은 막는다.
+# 프롬프트는 prompts.build_agent_prompt(observation) -> (system, user)가 만든다.
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """진짜 키를 비우고 네트워크를 막는다. 한 번이라도 요청이 나가면 테스트가 실패한다."""
+    sent = []
+
+    def blocked(*args, **kwargs):
+        sent.append(1)
+        raise AssertionError("테스트에서 진짜 AI를 부르면 안 된다")
+
+    # 빈 값이라도 환경 변수가 있으면 load_dotenv가 .env의 키로 덮어쓰지 않는다
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    monkeypatch.setattr(llm_client.requests, "post", blocked)
+    yield
+    assert sent == []
+
+
+@pytest.fixture
+def fake_ai(monkeypatch, no_network):
+    """가짜 ask_llm. reply에 답(문자열)이나 던질 예외를 넣고, calls에서 보낸 지시문을 본다."""
+    class Fake:
+        reply = answer("계속")
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, prompt, system=""):
+            self.calls.append((system, prompt))
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+    fake = Fake()
+    monkeypatch.setattr(agent, "ask_llm", fake)
+    return fake
+
+
+def fallback_of(observation, cause):
+    """AI 답을 못 쓸 때 나와야 하는 결과: 규칙 기반 행동 + 기록 "대체됨(원인)"."""
+    return {**agent.rule_based_action(observation), "log": f"대체됨({cause})"}
+
+
+# AI의 정상 답은 규칙 기반 행동과 달라도 그대로 통과한다
+@pytest.mark.parametrize("reply", [
+    {"action": "계속", "reason": "하루 더 본다"},
+    {"action": "할인", "discount": 10, "reason": "할인을 시험한다"},
+    {"action": "우승 선언", "winner": "B", "reason": "B의 클릭률이 높다"},
+])
+def test_ai_valid_answer_is_used(fake_ai, reply):
+    fake_ai.reply = json.dumps(reply, ensure_ascii=False)
+
+    out = agent.ai_action(observe())
+
+    assert out == {**reply, "log": None}
+    assert len(fake_ai.calls) == 1
+
+
+# 프롬프트의 4개 키를 모두 채워 null로 답해도, 행동에 필요 없는 값은 버린다
+def test_ai_answer_with_null_fields(fake_ai):
+    fake_ai.reply = json.dumps({"action": "계속", "winner": None, "discount": None,
+                                "reason": "더 본다"}, ensure_ascii=False)
+
+    out = agent.ai_action(observe())
+
+    assert out == {"action": "계속", "reason": "더 본다", "log": None}
+
+
+# AI에게는 prompts.py의 지시문을 보낸다
+def test_ai_receives_agent_prompt(fake_ai):
+    observation = observe()
+
+    agent.ai_action(observation)
+
+    assert fake_ai.calls == [prompts.build_agent_prompt(observation)]
+
+
+# rule_based_action의 결과를 observation["rule_action"]에 넣는다 (기존 값은 덮어쓴다)
+def test_ai_action_sets_rule_action(fake_ai):
+    observation = observe()  # 기존 rule_action은 "계속"이지만 규칙으로는 B 우승 선언이다
+
+    agent.ai_action(observation)
+
+    assert observation["rule_action"] == agent.rule_based_action(observation)
+    assert observation["rule_action"]["winner"] == "B"
+
+
+# rule_action이 없는 observation도 받는다
+def test_ai_action_works_without_rule_action(fake_ai):
+    observation = observe()
+    del observation["rule_action"]
+    fake_ai.reply = "JSON이 아닌 답"
+
+    out = agent.ai_action(observation)
+
+    assert out == fallback_of(observation, "JSON 아님")
+
+
+# AI의 답은 check_action의 안전 검사를 거친다
+@pytest.mark.parametrize("changes, reply, expected", [
+    # 9번 줄: 지고 있는 안 선언
+    ({}, answer("우승 선언", winner="A"), {"action": "계속", "log": "지고 있는 안 선언"}),
+    # 1번 줄: 최소 표본 미달
+    ({"impressions_a": MIN_N - 1}, answer("우승 선언", winner="B"),
+     {"action": "계속", "log": "최소 표본 미달"}),
+    # 3번 줄: 허용 밖 할인
+    ({}, answer("할인", discount=35), {"action": "할인", "discount": 20}),
+    # 6번 줄: 예산 없음 + 할인
+    ({"budget_left": 0}, answer("할인", discount=10), {"action": "우승 선언", "winner": "B"}),
+    # 8번 줄: 긴 이유
+    ({}, answer("계속", reason="가" * 300), {"action": "계속", "reason": "가" * 100}),
+])
+def test_ai_answer_goes_through_safety_check(fake_ai, changes, reply, expected):
+    fake_ai.reply = reply
+
+    out = agent.ai_action(observe(**changes))
+
+    assert {key: out.get(key) for key in expected} == expected
+
+
+# AI 답을 쓸 수 없으면 규칙 기반 행동을 쓴다
+@pytest.mark.parametrize("reply, cause", [
+    ("B가 이긴 것 같아요.", "JSON 아님"),
+    ("", "JSON 아님"),
+    (None, "JSON 아님"),                       # 답 내용이 비어 온 경우
+    ('["계속"]', "JSON 아님"),                 # JSON이지만 객체가 아니다
+    (answer("광고 끄기"), "목록에 없는 행동"),
+    (answer("우승 선언"), "값 오류"),          # winner가 없다
+    (answer("할인"), "값 오류"),               # discount가 없다
+])
+def test_ai_unusable_answer_falls_back_to_rule(fake_ai, reply, cause):
+    fake_ai.reply = reply
+    observation = observe()
+
+    out = agent.ai_action(observation)
+
+    assert out == fallback_of(observation, cause)
+
+
+# AI 호출이 실패하면 예외를 밖으로 내보내지 않고 규칙 기반 행동을 쓴다. 다시 부르지는 않는다
+@pytest.mark.parametrize("error", [
+    LLMError("AI 서버에 연결하지 못했습니다."),
+    LLMError("AI 호출 실패 (상태 코드 429)."),
+    TypeError("예상 못 한 응답 모양"),
+])
+@pytest.mark.parametrize("changes", [{}, {"clicks_b": 290}, {"impressions_a": 0, "clicks_a": 0}])
+def test_ai_call_failure_falls_back_to_rule(fake_ai, error, changes):
+    fake_ai.reply = error
+    observation = observe(**changes)
+
+    out = agent.ai_action(observation)
+
+    assert out == fallback_of(observation, "호출 실패")
+    assert len(fake_ai.calls) == 1
+
+
+# 호출이 실패했고 예산도 없으면, 대체된 "계속"도 6번 줄에 따라 1등 선언이 된다
+def test_ai_call_failure_without_budget_declares_leader(fake_ai):
+    fake_ai.reply = LLMError("실패")
+
+    out = agent.ai_action(observe(clicks_b=290, budget_left=0))
+
+    assert out["action"] == "우승 선언"
+    assert out["winner"] == "B"
+    assert out["log"] == "대체됨(호출 실패), 예산 부족"
+
+
+# 키가 없으면 진짜 ask_llm이 요청을 보내기 전에 실패하고, 규칙 기반 행동을 쓴다
+def test_ai_without_key_uses_rule(no_network):
+    observation = observe()
+
+    out = agent.ai_action(observation)
+
+    assert out == fallback_of(observation, "키 없음")
+
+
+# 코드블록(```)으로 감싼 답은 표시만 벗기고 검사한다
+@pytest.mark.parametrize("wrap", [
+    "```json\n{}\n```",
+    "```\n{}\n```",
+    "  \n```JSON\n{}\n```  \n",
+    "```json{}```",
+])
+def test_ai_code_block_is_unwrapped(fake_ai, wrap):
+    fake_ai.reply = wrap.replace("{}", answer("할인", discount=10))
+
+    out = agent.ai_action(observe())
+
+    assert out == {"action": "할인", "discount": 10, "reason": "테스트 이유", "log": None}
+
+
+# 코드블록을 벗긴 답도 안전 검사를 거친다
+def test_ai_code_block_still_checked(fake_ai):
+    fake_ai.reply = "```json\n" + answer("우승 선언", winner="A") + "\n```"
+
+    out = agent.ai_action(observe())
+
+    assert out["action"] == "계속"
+    assert out["log"] == "지고 있는 안 선언"
+
+
+# 코드블록 표시만 벗긴다. 앞뒤에 설명이 붙었거나, 닫히지 않았거나, 안이 JSON이 아니면 대체한다
+@pytest.mark.parametrize("wrap", [
+    "제 답은 이렇습니다.\n```json\n{}\n```",
+    "```json\n{}\n```\n이상입니다.",
+    "```json\n{}",
+    "```json\n계속합니다\n```",
+])
+def test_ai_only_code_block_marks_are_removed(fake_ai, wrap):
+    fake_ai.reply = wrap.replace("{}", answer("할인", discount=10))
+    observation = observe()
+
+    out = agent.ai_action(observation)
+
+    assert out == fallback_of(observation, "JSON 아님")
+
+
+# ── 프롬프트 (prompts.build_agent_prompt) ──
+
+def table_rows(text):
+    """프롬프트의 표 줄을 {첫 칸: 나머지 칸 목록}으로 읽는다. 숫자의 쉼표는 지운다."""
+    rows = {}
+    for line in text.splitlines():
+        if line.strip().startswith("|"):
+            cells = [cell.strip().replace(",", "") for cell in line.strip().strip("|").split("|")]
+            rows[cells[0]] = cells[1:]
+    return rows
+
+
+# 관찰 숫자는 표로 보여 준다: 안별 노출, 클릭, 클릭률
+def test_prompt_shows_each_side_in_table():
+    _, user = prompts.build_agent_prompt(observe())
+    rows = table_rows(user)
+
+    assert rows["A"] == [str(MIN_N), "276", "2.00%"]
+    assert rows["B"] == [str(MIN_N), "345", "2.50%"]
+
+
+# 관찰 숫자는 표로 보여 준다: 최소 표본, 라운드, 예산
+def test_prompt_shows_limits_in_table():
+    _, user = prompts.build_agent_prompt(observe())
+    rows = table_rows(user)
+
+    assert str(MIN_N) in rows["안별 최소 표본"][0]
+    assert "3" in rows["끝난 라운드"][0]
+    assert "10" in rows["최대 라운드"][0]
+    assert "50000" in rows["남은 예산"][0]
+    assert "10000" in rows["라운드당 비용"][0]
+
+
+# 노출이 0이어도 프롬프트를 만들 수 있다
+def test_prompt_handles_zero_impressions():
+    _, user = prompts.build_agent_prompt(
+        observe(impressions_a=0, clicks_a=0, impressions_b=0, clicks_b=0))
+
+    assert table_rows(user)["A"][:2] == ["0", "0"]
+
+
+# 답의 모양과 이유 100자 이내를 요청한다
+def test_prompt_asks_for_action_json():
+    system, user = prompts.build_agent_prompt(observe())
+    text = system + user
+
+    for word in ("JSON", "action", "winner", "discount", "reason",
+                 "계속", "우승 선언", "할인", "0, 5, 10, 15, 20", "100자 이내"):
+        assert word in text
+
+
+# 규칙 기반 행동(rule_action)은 AI에게 보여 주지 않는다
+def test_prompt_hides_rule_action():
+    observation = observe(rule_action={"action": "계속", "reason": "비밀 규칙 이유"})
+
+    system, user = prompts.build_agent_prompt(observation)
+
+    assert "비밀 규칙 이유" not in system + user

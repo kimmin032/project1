@@ -3,6 +3,8 @@
 문구 스타일이나 규칙을 바꾸고 싶으면 이 파일만 고치면 된다.
 """
 
+from stats import min_sample_size
+
 # 화면 드롭다운에 보여줄 페르소나 목록
 PERSONAS = [
     "가성비 중심 대학생",
@@ -129,3 +131,55 @@ def build_prompt(description: str, persona: str, framework: str = "자동"):
         email_max=CHANNEL_LIMITS["email_subject"] - len(EMAIL_AD_PREFIX),
     )
     return SYSTEM_PROMPT, user
+
+
+# ── 실험 진행 에이전트의 지시문 ──
+
+AGENT_SYSTEM_PROMPT = (
+    "너는 쇼핑몰 광고의 A/B 테스트를 진행하는 담당자다. 관찰한 숫자를 보고 다음 행동 하나를 고른다. "
+    "반드시 JSON만 출력하고, 코드블록(```)이나 설명 문장은 붙이지 않는다."
+)
+
+AGENT_USER_TEMPLATE = """지금까지의 A/B 테스트 관찰 결과다.
+
+| 안 | 노출 | 클릭 | 클릭률 |
+|---|---|---|---|
+{side_rows}
+
+| 항목 | 값 |
+|---|---|
+| 안별 최소 표본 | {min_n:,}회 |
+| 기준 클릭률 | {baseline:.2%} |
+| 최소 감지 차이 | {mde:.2%} |
+| 끝난 라운드 | {round} |
+| 최대 라운드 | {max_rounds} |
+| 남은 예산 | {budget_left:,}원 |
+| 라운드당 비용 | {round_cost:,}원 |
+
+[고를 수 있는 행동]
+- 계속: 데이터를 더 모은다.
+- 우승 선언: 두 안 모두 최소 표본을 채웠고 차이가 통계적으로 의미 있을 때, 클릭률이 높은 안을 고른다.
+- 할인: 할인율을 정한다. 허용 값은 0, 5, 10, 15, 20 (%)뿐이다.
+
+[출력 형식 - 이 JSON만 출력]
+{{"action": "계속" 또는 "우승 선언" 또는 "할인",
+  "winner": "A" 또는 "B" (우승 선언이 아니면 null),
+  "discount": 할인율 정수 (할인이 아니면 null),
+  "reason": "고른 이유 (100자 이내)"}}"""
+
+
+def build_agent_prompt(observation):
+    """(system, user) 지시문 두 개를 만들어 돌려준다. rule_action은 AI에게 보여 주지 않는다."""
+    rows = []
+    for name, side in (("A", "a"), ("B", "b")):
+        shown, clicks = observation["impressions_" + side], observation["clicks_" + side]
+        rate = f"{clicks / shown:.2%}" if shown else "-"
+        rows.append(f"| {name} | {shown:,} | {clicks:,} | {rate} |")
+    keys = ("baseline", "mde", "round", "max_rounds", "budget_left", "round_cost")
+    user = AGENT_USER_TEMPLATE.format(
+        side_rows="\n".join(rows),
+        min_n=min_sample_size(observation["baseline"], observation["mde"]),
+        **{key: observation[key] for key in keys},
+    )
+    return AGENT_SYSTEM_PROMPT, user
+

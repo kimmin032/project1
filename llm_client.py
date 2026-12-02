@@ -21,12 +21,16 @@ class LLMError(Exception):
     """AI 호출이 실패했을 때 쓰는 에러. 메시지에는 키가 절대 들어가지 않는다."""
 
 
+class LLMKeyError(LLMError):
+    """API 키가 없어서 AI를 부르지 못했을 때 쓰는 에러."""
+
+
 def ask_llm(prompt: str, system: str = "") -> str:
     """AI에게 질문(prompt)을 보내고 답변 글자(str)를 돌려준다."""
     load_dotenv()
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
-        raise LLMError(".env 파일에 OPENROUTER_API_KEY가 없습니다.")
+        raise LLMKeyError(".env 파일에 OPENROUTER_API_KEY가 없습니다.")
 
     messages = []
     if system:

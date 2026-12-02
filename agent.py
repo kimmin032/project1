@@ -1,11 +1,14 @@
-"""AI가 고른 행동을 notes.md의 안전 규칙 표로 검사하는 파일.
+"""AI나 규칙으로 행동을 고르고, notes.md의 안전 규칙 표로 검사하는 파일.
 
 observation의 구성은 test_agent.py의 설명과 observe()를 참고한다.
 """
 
 import json
 import math
+import re
 
+from llm_client import LLMKeyError, ask_llm
+from prompts import build_agent_prompt
 from stats import A_WINS, B_WINS, UNKNOWN, compare, min_sample_size
 
 CONTINUE = "계속"
@@ -14,6 +17,10 @@ DISCOUNT = "할인"
 
 DISCOUNT_STEPS = (0, 5, 10, 15, 20)
 MAX_REASON_LENGTH = 100
+REPLACED = "대체됨"
+
+# 답 전체가 ``` 또는 ```json 코드블록 하나로 감싸진 경우
+_CODE_BLOCK = re.compile(r"\A\s*```(?:json)?(.*)```\s*\Z", re.DOTALL | re.IGNORECASE)
 
 
 def _parse(raw):
@@ -105,7 +112,7 @@ def check_action(action, observation):
     chosen = _parse(action)
     if chosen is None or not _is_usable(chosen):
         chosen = observation["rule_action"]
-        logs.append("대체됨")
+        logs.append(REPLACED)
 
     name = chosen["action"]
     out = {"action": name, "reason": str(chosen.get("reason") or "")}
@@ -142,3 +149,44 @@ def check_action(action, observation):
     out["reason"] = out["reason"][:MAX_REASON_LENGTH]
     out["log"] = ", ".join(logs) or None
     return out
+
+
+def _unusable_cause(reply):
+    """AI 답을 쓸 수 없는 원인. 쓸 수 있으면 None."""
+    data = _parse(reply)
+    if data is None:
+        return "JSON 아님"
+    if data.get("action") not in (CONTINUE, DECLARE, DISCOUNT):
+        return "목록에 없는 행동"
+    if not _is_usable(data):
+        return "값 오류"
+    return None
+
+
+def ai_action(observation):
+    """AI에게 행동을 묻고 check_action으로 검사한 결과를 돌려준다. 예외를 밖으로 내보내지 않는다.
+
+    observation["rule_action"]에는 규칙 기반 행동을 써넣는다.
+    AI 답을 쓸 수 없으면 그 행동을 쓰고, 기록을 "대체됨(원인)"으로 남긴다.
+    """
+    observation["rule_action"] = rule_based_action(observation)
+    system, user = build_agent_prompt(observation)
+
+    reply, cause = "", None
+    try:
+        reply = ask_llm(user, system=system)
+    except LLMKeyError:
+        cause = "키 없음"
+    except Exception:  # 어떤 이유로 실패해도 규칙 기반 행동으로 계속한다
+        cause = "호출 실패"
+
+    if isinstance(reply, str):
+        block = _CODE_BLOCK.match(reply)
+        if block:  # 코드블록 표시만 벗긴다
+            reply = block.group(1)
+    cause = cause or _unusable_cause(reply)
+
+    result = check_action(reply, observation)
+    if cause:
+        result["log"] = result["log"].replace(REPLACED, f"{REPLACED}({cause})", 1)
+    return result
