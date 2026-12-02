@@ -223,6 +223,34 @@ def test_continue_before_max_rounds():
     assert out["log"] is None
 
 
+# 표 6·7번째 줄: 예산이 없거나 최대 라운드면 할인도 막고 현재 1등을 선언한다
+@pytest.mark.parametrize("changes", [
+    {"budget_left": 9999},             # 6번째 줄
+    {"budget_left": 0},                # 6번째 줄
+    {"round": 10, "max_rounds": 10},   # 7번째 줄
+    {"round": 11, "max_rounds": 10},   # 7번째 줄
+])
+@pytest.mark.parametrize("discount", [10, 35])  # 허용 값과 허용 밖 값 모두
+def test_stop_instead_of_discount(changes, discount):
+    out = check_action(answer("할인", discount=discount), observe(**changes))
+
+    assert out["action"] == "우승 선언"
+    assert out["winner"] == "B"
+    assert "discount" not in out
+    assert out["log"] is not None
+
+
+# 표 6·7번째 줄의 경계: 예산이 딱 1라운드 남았고 최대 라운드 직전이면 할인을 통과시킨다
+def test_keep_discount_at_last_possible_round():
+    observation = observe(budget_left=10000, round=9, max_rounds=10)
+
+    out = check_action(answer("할인", discount=10), observation)
+
+    assert out["action"] == "할인"
+    assert out["discount"] == 10
+    assert out["log"] is None
+
+
 # 표 8번째 줄: 이유가 너무 김(300자) → 앞에서부터 100자만 남긴다
 def test_truncate_long_reason():
     reason = "가나다라마바사아자차" * 30  # 300자

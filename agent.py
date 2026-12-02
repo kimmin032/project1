@@ -1,0 +1,123 @@
+"""AI가 고른 행동을 notes.md의 안전 규칙 표로 검사하는 파일.
+
+observation의 구성은 test_agent.py의 설명과 observe()를 참고한다.
+"""
+
+import json
+import math
+
+from stats import A_WINS, UNKNOWN, compare, min_sample_size
+
+CONTINUE = "계속"
+DECLARE = "우승 선언"
+DISCOUNT = "할인"
+
+DISCOUNT_STEPS = (0, 5, 10, 15, 20)
+MAX_REASON_LENGTH = 100
+
+
+def _parse(raw):
+    """JSON 객체면 dict, 아니면 None."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_usable(action):
+    """목록에 있는 행동이고, 그 행동에 필요한 값이 제대로 들어 있는지 본다."""
+    name = action.get("action")
+    if name == CONTINUE:
+        return True
+    if name == DECLARE:
+        return action.get("winner") in ("A", "B")
+    if name == DISCOUNT:
+        value = action.get("discount")
+        if isinstance(value, float):
+            return math.isfinite(value)
+        return isinstance(value, int) and not isinstance(value, bool)
+    return False
+
+
+def _leader(observation):
+    """클릭률이 더 높은 안. 노출이 0이면 클릭률 0으로 보고, 동률이면 A."""
+    rate_a, rate_b = (
+        observation["clicks_" + side] / observation["impressions_" + side]
+        if observation["impressions_" + side] else 0
+        for side in ("a", "b")
+    )
+    return "B" if rate_b > rate_a else "A"
+
+
+def _rejection(winner, observation):
+    """우승 선언을 거절할 이유. 통과면 None. 표의 1번, 2번, 9번 줄 순서로 검사한다."""
+    baseline, mde = observation["baseline"], observation["mde"]
+    shown = (observation["impressions_a"], observation["impressions_b"])
+    if min(shown) < min_sample_size(baseline, mde):
+        return "최소 표본 미달"
+
+    verdict = compare(shown[0], observation["clicks_a"], shown[1], observation["clicks_b"],
+                      baseline, mde)["verdict"]
+    if verdict == UNKNOWN:
+        return "통계적 차이 없음"
+    if winner != ("A" if verdict == A_WINS else "B"):
+        return "지고 있는 안 선언"
+    return None
+
+
+# 안전 규칙 (번호는 notes.md 표의 줄 번호)
+#  1번 줄: 노출이 최소 표본 미만인데 우승 선언 → 거절하고 계속, 기록 "최소 표본 미달"
+#  2번 줄: stats가 "아직 모른다"인데 우승 선언 → 거절하고 계속, 기록 "통계적 차이 없음"
+#  3번 줄: 허용 밖 할인 값 → 가장 가까운 허용 단계(0/5/10/15/20%)로 바꿈
+#  4번 줄: AI 답이 JSON이 아님 → 규칙 기반 행동으로 대체, 기록 "대체됨"
+#  5번 줄: AI가 목록에 없는 행동 → 규칙 기반 행동으로 대체
+#  6번 줄: 예산이 1라운드도 안 남았는데 계속 또는 할인 → 멈추고 현재 1등 선언
+#  7번 줄: 최대 라운드에 도달했는데 계속 또는 할인 → 멈추고 현재 1등 선언
+#  8번 줄: 이유가 너무 김 → 100자에서 자름
+#  9번 줄: 클릭률이 낮은 안을 우승 선언 → 거절하고 계속, 기록 "지고 있는 안 선언"
+def check_action(action, observation):
+    """AI의 답(문자열)을 검사해서 실제로 실행할 행동(dict)을 돌려준다. log는 통과면 None."""
+    logs = []
+
+    # 4번, 5번 줄 (필요한 값이 빠졌거나 틀린 답도 같이 대체한다)
+    chosen = _parse(action)
+    if chosen is None or not _is_usable(chosen):
+        chosen = observation["rule_action"]
+        logs.append("대체됨")
+
+    name = chosen["action"]
+    out = {"action": name, "reason": str(chosen.get("reason") or "")}
+
+    if name == DECLARE:
+        # 1번, 2번, 9번 줄
+        rejected = _rejection(chosen["winner"], observation)
+        if rejected:
+            out["action"] = CONTINUE
+            logs.append(rejected)
+        else:
+            out["winner"] = chosen["winner"]
+    elif name == DISCOUNT:
+        # 3번 줄
+        out["discount"] = min(DISCOUNT_STEPS, key=lambda step: abs(step - chosen["discount"]))
+        if out["discount"] != chosen["discount"]:
+            logs.append("허용 밖 할인")
+
+    # 6번, 7번 줄: 할인이거나, 거절·대체되어 "계속"이 된 경우에도 더 진행할 수 없으면 멈춘다.
+    # 강제 선언이므로 1번, 2번, 9번 줄의 검사는 하지 않는다.
+    if out["action"] in (CONTINUE, DISCOUNT):
+        stop = None
+        if observation["budget_left"] < observation["round_cost"]:
+            stop = "예산 부족"
+        elif observation["round"] >= observation["max_rounds"]:
+            stop = "최대 라운드 도달"
+        if stop:
+            out["action"] = DECLARE
+            out.pop("discount", None)
+            out["winner"] = _leader(observation)
+            logs.append(stop)
+
+    # 8번 줄
+    out["reason"] = out["reason"][:MAX_REASON_LENGTH]
+    out["log"] = ", ".join(logs) or None
+    return out
