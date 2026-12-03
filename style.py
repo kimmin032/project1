@@ -150,9 +150,9 @@ def empty_html() -> str:
     ).format(icon("chiicawa", 48))
 
 
-def slot_html(title: str) -> str:
-    """아직 만들지 않은 영역의 자리 표시. title은 고정 문구만 넣는다."""
-    return '<div class="cute-empty">{}<br>준비 중이에요</div>'.format(title)
+def empty_reviews_html() -> str:
+    """아직 카피가 없을 때 후기 말풍선 자리에 보여 주는 안내."""
+    return '<div class="cute-empty">후기 말풍선<br>위에서 카피를 만들면 A안·B안 후기가 여기에 보여요</div>'
 
 
 _STAR = (
@@ -299,6 +299,21 @@ CSS = """
   white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1.05rem; color: var(--brown);
   font-family: 'Gowun Dodum', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
   background: #fff; border: 2px solid #b7dd8a; border-radius: 10px; padding: .6rem .8rem;
+}
+/* 후기 말풍선: 둥근 상자 + 왼쪽 아래 꼬리 */
+[class*="st-key-bubble_"] {
+  position: relative; background: #fff; border: 3px solid var(--pink-light); border-radius: 18px;
+  padding: .6rem 1rem; margin-bottom: 14px;
+}
+[class*="st-key-bubble_b_"] { border-color: var(--green-light); }
+[class*="st-key-bubble_"]::after {
+  content: ""; position: absolute; left: 26px; bottom: -10px; width: 14px; height: 14px; background: #fff;
+  border-right: 3px solid var(--pink-light); border-bottom: 3px solid var(--pink-light); transform: rotate(45deg);
+}
+[class*="st-key-bubble_b_"]::after { border-color: var(--green-light); }
+[class*="st-key-bubble_"] [data-testid="stText"] {
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1.15rem; color: var(--brown);
+  font-family: 'Gowun Dodum', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
 }
 </style>
 """.replace("__STAR__", _STAR)

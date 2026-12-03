@@ -3,14 +3,17 @@
 AI가 쓴 글(reason)은 HTML·마크다운으로 해석되지 않도록 st.text로만 출력한다.
 """
 
+import json
+
 import altair as alt
 import pandas as pd
 import streamlit as st
 
 import agent
 import duel
+import reviews
 from stats import compare
-from style import band, ribbon_divider, slot_html
+from style import band, empty_reviews_html, ribbon_divider
 
 SIDES = (("A안", "a"), ("B안", "b"))
 LINE_COLORS = ["#ff6fa5", "#8cc152"]  # A안 분홍, B안 연두
@@ -182,6 +185,30 @@ def _render_duel(budget, impressions, max_rounds, price, margin):
         _draw_duel_result(st.session_state["duel_data"])
 
 
+def _render_reviews():
+    """위에서 만든 A안·B안 문구의 가상 고객 후기를 말풍선으로 보여 준다. 클릭 숫자에는 쓰지 않는다."""
+    result = (st.session_state.get("output") or {}).get("result")
+    if not result:
+        st.markdown(empty_reviews_html(), unsafe_allow_html=True)
+        return
+
+    st.markdown(band("후기 말풍선", "pink", "chiicawa"), unsafe_allow_html=True)
+    st.caption("가상 고객의 후기입니다. 실제 고객 반응이 아니며 클릭 숫자에 반영되지 않습니다.")
+    with st.spinner("가상 고객의 후기를 받는 중..."):
+        sides = [(name, json.loads(reviews.get_reviews(result[key]["copy"]))["reviews"])
+                 for name, key in SIDES]
+    if any(item["prepared"] for _, items in sides for item in items):
+        st.caption("일부 또는 전부는 AI 답 대신 미리 써 둔 후기입니다.")
+
+    for column, (name, items), (_, key) in zip(st.columns(2), sides, SIDES):
+        with column:
+            st.markdown("**{} 후기**".format(name))
+            for number, item in enumerate(items):
+                with st.container(key="bubble_{}_{}".format(key, number)):
+                    st.markdown("**{} {}**".format(item["icon"], item["name"]))
+                    st.text(item["review"])
+
+
 def render():
     st.markdown(band("에이전트 실행", "pink", "laco"), unsafe_allow_html=True)
     st.caption("가짜 데이터로 A/B 테스트를 라운드마다 진행합니다. 위에서 만든 문구와는 연결되지 않습니다.")
@@ -234,5 +261,5 @@ def render():
             _draw_all(data)
 
     with st.container(key="agent_review"):
-        st.markdown(slot_html("후기 말풍선"), unsafe_allow_html=True)
+        _render_reviews()
     st.markdown(ribbon_divider(), unsafe_allow_html=True)
