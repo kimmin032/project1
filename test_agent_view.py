@@ -7,6 +7,7 @@ import streamlit
 from streamlit.testing.v1 import AppTest
 
 import agent
+import duel
 import llm_client
 from test_agent import GO, answer
 
@@ -84,12 +85,14 @@ def test_inputs_have_defaults_and_limits(ai):
     assert ai.calls == 0
 
 
-# 최대 라운드만 접는 영역 안에 있다
-def test_only_max_rounds_is_folded(ai):
+# 최대 라운드, 가격, 마진은 접는 영역 안에 있다
+def test_folded_settings(ai):
     at = open_app()
 
     folded = [widget.key for box in at.expander for widget in box.number_input]
-    assert folded == ["agent_max_rounds"]
+    assert folded == ["agent_max_rounds", "agent_price", "agent_margin"]
+    assert at.number_input(key="agent_price").value == 10000
+    assert at.number_input(key="agent_margin").value == 30
 
 
 def test_duel_and_review_places_are_reserved(ai):
@@ -244,3 +247,102 @@ def test_without_key_runs_by_rule(ai, monkeypatch):
 
     assert "우승안: B안" in texts(at)
     assert any("규칙 기반" in i.value for i in at.info)
+
+
+# ── 대결 영역 ──
+
+def duel_app(at, choice=None, discount=None):
+    if choice:
+        at.radio(key="duel_choice").set_value(choice)
+    if discount is not None:
+        at.selectbox(key="duel_discount").set_value(discount)
+    at.button(key="duel_run").click().run()
+    assert not at.exception
+    return at
+
+
+def test_duel_inputs_and_answer_hidden_before_run(ai):
+    at = open_app()
+
+    assert list(at.radio(key="duel_choice").options) == ["A안", "B안"]
+    assert list(at.selectbox(key="duel_discount").options) == ["0%", "5%", "10%", "15%", "20%"]
+    assert "정답 공개" not in everything(at)
+    assert ai.calls == 0
+
+
+def test_duel_shows_three_bars_and_answer(ai, charts):
+    at = duel_app(open_app(), choice="A", discount=10)
+
+    chart = charts[-1]
+    assert chart.to_dict()["mark"]["type"] == "bar"
+    assert list(chart.data["방식"]) == ["사람", "에이전트", "50:50"]
+    expected = agent_duel("A", 10)
+    assert list(chart.data["총 이익"]) == [r["profit"] for r in expected.values()]
+    assert chart.to_dict()["encoding"]["y"]["field"] == "총 이익"
+    table = at.table[0].value
+    assert table.loc["사람"]["고른 안"] == "A안"
+    assert table.loc["사람"]["정답(B)"] == "오답"
+    assert list(table.columns)[:3] == ["고른 안", "총 이익", "총 클릭(참고)"]
+    assert table.loc["사람"]["총 이익"] == "{:,.0f}원".format(expected["사람"]["profit"])
+    assert table.loc["사람"]["총 클릭(참고)"] == "{:,}".format(expected["사람"]["clicks"])
+    assert "정답 공개: 실제로는 B가 더 좋았다" in everything(at)
+    assert "이익 = 클릭 수 × 가격 × (마진 - 할인율)" in everything(at)
+
+
+def test_duel_result_survives_rerun(ai):
+    at = duel_app(open_app(), choice="B")
+    calls = ai.calls
+
+    at.run()
+
+    assert "정답 공개" in everything(at)
+    assert ai.calls == calls
+
+
+def test_duel_without_budget_warns(ai):
+    at = open_app()
+    at.number_input(key="agent_budget").set_value(5000)
+
+    duel_app(at)
+
+    assert ai.calls == 0
+    assert any("10,000원" in w.value for w in at.warning)
+    assert "정답 공개" not in everything(at)
+
+
+def agent_duel(choice, discount):
+    """화면 기본 입력으로 돌린 대결 결과. 가짜 AI는 계속이라고만 답한다."""
+    return duel.run_duel(choice, discount)
+
+
+def test_duel_uses_price_and_margin_from_settings(ai, charts):
+    at = open_app()
+    at.number_input(key="agent_price").set_value(20000)
+    at.number_input(key="agent_margin").set_value(50)
+
+    duel_app(at, choice="B", discount=10)
+
+    expected = duel.run_duel("B", 10, price=20000, margin=50)
+    assert list(charts[-1].data["총 이익"]) == [r["profit"] for r in expected.values()]
+    assert "가격 20,000원" in everything(at) and "마진 50%" in everything(at)
+
+
+# 세부 설정의 가격과 마진은 에이전트 실행과 대결 모두에서 AI 프롬프트에 들어간다
+@pytest.mark.parametrize("button", ["agent_run", "duel_run"])
+def test_ai_prompt_uses_price_and_margin_from_settings(ai, monkeypatch, button):
+    prompts_sent = []
+
+    def record(prompt, system=""):
+        prompts_sent.append(prompt)
+        return GO
+
+    monkeypatch.setattr(agent, "ask_llm", record)
+    at = open_app()
+    at.number_input(key="agent_price").set_value(20000)
+    at.number_input(key="agent_margin").set_value(50)
+
+    at.button(key=button).click().run()
+
+    assert not at.exception
+    assert prompts_sent
+    assert all("| 가격 | 20,000원 |" in p and "| 마진 | 50% |" in p for p in prompts_sent)

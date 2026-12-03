@@ -31,6 +31,8 @@ IMPRESSIONS_PER_ROUND = 2000  # 한 라운드에 안마다 더하는 노출 수
 MAX_ROUNDS = 15
 ROUND_COST = 10000  # 원
 BUDGET = MAX_ROUNDS * ROUND_COST
+PRICE = 10000  # 원
+MARGIN = 30    # %. 할인율과 같은 단위로 두어 계산에 소수 오차가 생기지 않게 한다
 
 # 답 전체가 ``` 또는 ```json 코드블록 하나로 감싸진 경우
 _CODE_BLOCK = re.compile(r"\A\s*```(?:json)?(.*)```\s*\Z", re.DOTALL | re.IGNORECASE)
@@ -248,12 +250,19 @@ def _print_summary(totals, rounds_run, winner, budget_left):
     print(f"남은 예산: {budget_left:,}원")
 
 
+def rule_agent(observation):
+    """AI를 부르지 않는 에이전트. 규칙 기반 행동을 안전 규칙으로 검사한 결과를 돌려준다."""
+    observation["rule_action"] = rule_based_action(observation)
+    return check_action(json.dumps(observation["rule_action"], ensure_ascii=False), observation)
+
+
 def iter_rounds(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
                 impressions_per_round=IMPRESSIONS_PER_ROUND, max_rounds=MAX_ROUNDS,
-                budget=BUDGET, round_cost=ROUND_COST):
+                budget=BUDGET, round_cost=ROUND_COST, decide=None, price=PRICE, margin=MARGIN):
     """가짜 데이터를 라운드마다 쌓으며 ai_action으로 행동을 정하고, 라운드 기록을 하나씩 넘겨준다.
 
-    우승 선언이 나오면 멈춘다. 아무것도 출력하지 않는다.
+    우승 선언이 나오면 멈춘다. 아무것도 출력하지 않는다. decide를 주면 ai_action 대신 쓴다.
+    price(원)와 margin(%)은 판단에 쓰도록 observation에 넣는다.
     할인 d%를 고르면 바로 다음 라운드 한 번만 두 안의 실제 클릭률에 (1 + d/100)을 곱한다.
     """
     rng = random.Random(seed)
@@ -273,9 +282,10 @@ def iter_rounds(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
             "baseline": BASELINE, "mde": MDE,
             "round": number, "max_rounds": max_rounds,
             "budget_left": budget_left, "round_cost": round_cost,
+            "price": price, "margin": margin,
         }
         observation["rule_action"] = rule_based_action(observation)
-        result = ai_action(observation)
+        result = (decide or ai_action)(observation)
 
         yield {"round": number, "discount": discount, **totals, "result": result}
 

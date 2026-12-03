@@ -8,11 +8,13 @@ import pandas as pd
 import streamlit as st
 
 import agent
+import duel
 from stats import compare
 from style import band, ribbon_divider, slot_html
 
 SIDES = (("A안", "a"), ("B안", "b"))
 LINE_COLORS = ["#ff6fa5", "#8cc152"]  # A안 분홍, B안 연두
+DUEL_COLORS = ["#ffb347", "#ff6fa5", "#8cc152"]  # 사람, 에이전트, 50:50
 FORCED_LOGS = ("예산 부족", "최대 라운드 도달")  # agent.check_action이 강제 선언에 남기는 기록
 
 
@@ -120,6 +122,66 @@ def _draw_all(data, running=False):
         _draw_card(rounds)
 
 
+def _duel_chart(result):
+    data = pd.DataFrame([{"방식": name, "총 이익": row["profit"], "총 클릭": row["clicks"]}
+                         for name, row in result.items()])
+    return alt.Chart(data).mark_bar().encode(
+        x=alt.X("방식:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("총 이익:Q", title="총 이익 (원)"),
+        color=alt.Color("방식:N", legend=None,
+                        scale=alt.Scale(domain=list(result), range=DUEL_COLORS)),
+        tooltip=["방식:N", alt.Tooltip("총 이익:Q", format=",.0f"), "총 클릭:Q"],
+    )
+
+
+def _draw_duel_result(data):
+    result = data["result"]
+    st.caption(data["conditions"])
+    st.altair_chart(_duel_chart(result), use_container_width=True)
+    st.table(pd.DataFrame(
+        [{"고른 안": row["pick"] + "안", "총 이익": "{:,.0f}원".format(row["profit"]),
+          "총 클릭(참고)": "{:,}".format(row["clicks"]),
+          "총 노출": "{:,}".format(row["impressions"]),
+          "정답(B)": "정답" if row["correct"] else "오답"} for row in result.values()],
+        index=list(result)))
+    st.markdown("**정답 공개: 실제로는 B가 더 좋았다**")
+
+
+def _render_duel(budget, impressions, max_rounds, price, margin):
+    """사람이 고른 안·할인과 에이전트, 50:50을 같은 예산과 seed로 비교한다. 입력값은 위의 것을 쓴다."""
+    st.markdown(band("대결 영역", "green", "woosagi"), unsafe_allow_html=True)
+    st.caption("위의 예산·노출·최대 라운드와 같은 seed({})로 세 방식을 비교합니다.".format(agent.SEED))
+    col_side, col_discount = st.columns(2)
+    with col_side:
+        choice = st.radio("내가 고를 안", ["A", "B"], format_func="{}안".format,
+                          horizontal=True, key="duel_choice")
+    with col_discount:
+        discount = st.selectbox("내가 고를 할인율", agent.DISCOUNT_STEPS,
+                                format_func="{}%".format, key="duel_discount")
+    st.caption("이익 = 클릭 수 × 가격 × (마진 - 할인율). 클릭 하나를 판매 하나로 보는 단순 가정입니다.")
+    st.caption("에이전트는 우승을 선언하면 남은 노출을 모두 우승안에 씁니다.")
+
+    if st.button("대결 시작", key="duel_run"):
+        st.session_state.pop("duel_data", None)
+        if budget < agent.ROUND_COST:
+            st.warning("예산이 한 라운드 비용 {:,}원보다 적어 실행할 수 없습니다.".format(agent.ROUND_COST))
+        else:
+            with st.spinner("대결을 진행하는 중..."):
+                result = duel.run_duel(choice, discount, impressions_per_round=int(impressions),
+                                       max_rounds=int(max_rounds), budget=int(budget),
+                                       price=int(price), margin=int(margin))
+            st.session_state["duel_data"] = {
+                "result": result,
+                "conditions": ("결과 조건: 내 선택 {}안·할인 {}%, 예산 {:,}원, 안별 노출 {:,}회, "
+                               "최대 {}라운드, 가격 {:,}원, 마진 {}%").format(
+                    choice, discount, int(budget), int(impressions), int(max_rounds),
+                    int(price), int(margin)),
+            }
+
+    if "duel_data" in st.session_state:
+        _draw_duel_result(st.session_state["duel_data"])
+
+
 def render():
     st.markdown(band("에이전트 실행", "pink", "laco"), unsafe_allow_html=True)
     st.caption("가짜 데이터로 A/B 테스트를 라운드마다 진행합니다. 위에서 만든 문구와는 연결되지 않습니다.")
@@ -137,10 +199,15 @@ def render():
         with st.expander("세부 설정", expanded=False):
             max_rounds = st.number_input("최대 라운드", min_value=1, max_value=30,
                                          value=agent.MAX_ROUNDS, step=1, key="agent_max_rounds")
+            price = st.number_input("가격 (원)", min_value=100, value=duel.PRICE, step=1000,
+                                    key="agent_price")
+            margin = st.number_input("마진 (%)", min_value=0, max_value=100, value=duel.MARGIN,
+                                     step=1, key="agent_margin")
+            st.caption("가격과 마진은 AI의 판단과 대결의 이익 계산에 씁니다.")
         clicked = st.button("에이전트 실행", type="primary", key="agent_run")
 
     with st.container(key="agent_duel"):
-        st.markdown(slot_html("대결 영역"), unsafe_allow_html=True)
+        _render_duel(budget, impressions, max_rounds, price, margin)
 
     # key는 라운드마다 다시 그리는 부분의 바깥에 한 번만 붙인다 (같은 key를 두 번 만들면 오류)
     with st.container(key="agent_result"):
@@ -154,7 +221,8 @@ def render():
             data = st.session_state["agent_data"] = {"rounds": [], "done": False}
             with st.spinner("에이전트가 실험을 진행하는 중... (다른 버튼을 누르면 중단됩니다)"):
                 for record in agent.iter_rounds(impressions_per_round=int(impressions),
-                                                max_rounds=int(max_rounds), budget=int(budget)):
+                                                max_rounds=int(max_rounds), budget=int(budget),
+                                                price=int(price), margin=int(margin)):
                     data["rounds"].append(record)
                     with area.container():
                         _draw_all(data, running=True)

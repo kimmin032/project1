@@ -40,6 +40,7 @@ def observe(**changes):
         "baseline": BASELINE, "mde": MDE,
         "round": 3, "max_rounds": 10,
         "budget_left": 50000, "round_cost": 10000,
+        "price": 10000, "margin": 30,
         "rule_action": {"action": "계속", "reason": "규칙: 데이터를 더 모은다"},
     }
     observation.update(changes)
@@ -616,6 +617,48 @@ def test_prompt_shows_limits_in_table():
     assert "10" in rows["최대 라운드"][0]
     assert "50000" in rows["남은 예산"][0]
     assert "10000" in rows["라운드당 비용"][0]
+
+
+# 가격과 마진도 표로 보여 준다
+@pytest.mark.parametrize("price, margin", [(10000, 30), (25000, 45)])
+def test_prompt_shows_price_and_margin(price, margin):
+    _, user = prompts.build_agent_prompt(observe(price=price, margin=margin))
+    rows = table_rows(user)
+
+    assert rows["가격"] == [f"{price}원"]
+    assert rows["마진"] == [f"{margin}%"]
+
+
+# 할인의 비용을 설명한다
+def test_prompt_explains_discount_cost():
+    _, user = prompts.build_agent_prompt(observe())
+
+    assert "할인하면 클릭당 이익이 줄어든다" in user
+    assert "클릭당 이익 = 가격 × (마진 - 할인율)" in user
+
+
+# 할인의 효과도 설명한다: 다음 한 라운드에만 클릭률이 오른다
+def test_prompt_explains_discount_effect():
+    _, user = prompts.build_agent_prompt(observe())
+
+    assert "다음 한 라운드만 클릭률이 (1 + 할인율)배가 된다" in user
+
+
+# iter_rounds는 가격과 마진을 observation에 넣는다
+@pytest.mark.parametrize("settings, expected", [
+    ({}, (10000, 30)),
+    ({"price": 25000, "margin": 45}, (25000, 45)),
+])
+def test_rounds_observe_price_and_margin(settings, expected):
+    seen = []
+
+    def decide(observation):
+        seen.append((observation["price"], observation["margin"]))
+        return agent.rule_agent(observation)
+
+    list(agent.iter_rounds(impressions_per_round=100, max_rounds=2, decide=decide, **settings))
+
+    assert seen == [expected, expected]
 
 
 # 노출이 0이어도 프롬프트를 만들 수 있다

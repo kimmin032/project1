@@ -155,6 +155,13 @@ AGENT_USER_TEMPLATE = """지금까지의 A/B 테스트 관찰 결과다.
 | 최대 라운드 | {max_rounds} |
 | 남은 예산 | {budget_left:,}원 |
 | 라운드당 비용 | {round_cost:,}원 |
+| 가격 | {price:,}원 |
+| 마진 | {margin}% |
+
+[할인과 이익]
+- 할인하면 다음 한 라운드만 클릭률이 (1 + 할인율)배가 된다. 예: 10% 할인이면 1.1배.
+- 클릭당 이익 = 가격 × (마진 - 할인율)
+- 할인하면 클릭당 이익이 줄어든다. 할인율이 마진보다 크면 클릭할수록 손해다.
 
 [고를 수 있는 행동]
 - 계속: 데이터를 더 모은다.
@@ -175,7 +182,8 @@ def build_agent_prompt(observation):
         shown, clicks = observation["impressions_" + side], observation["clicks_" + side]
         rate = f"{clicks / shown:.2%}" if shown else "-"
         rows.append(f"| {name} | {shown:,} | {clicks:,} | {rate} |")
-    keys = ("baseline", "mde", "round", "max_rounds", "budget_left", "round_cost")
+    keys = ("baseline", "mde", "round", "max_rounds", "budget_left", "round_cost",
+            "price", "margin")
     user = AGENT_USER_TEMPLATE.format(
         side_rows="\n".join(rows),
         min_n=min_sample_size(observation["baseline"], observation["mde"]),
