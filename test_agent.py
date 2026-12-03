@@ -12,6 +12,11 @@ check_action(action, observation)의 입출력 약속
 """
 
 import json
+import os
+import random
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -766,3 +771,266 @@ def test_ai_action_keeps_ai_reason(fake_ai):
     assert "지고 있는 안 선언" in out["reason"]
     assert out["ai_reason"] == AI_REASON
 
+
+
+# ── run_loop(): 가짜 데이터를 라운드마다 쌓으며 ai_action으로 행동을 정한다 ──
+# run_loop(seed=고정값, true_rate_a=0.02, true_rate_b=0.025, impressions_per_round=...,
+#          max_rounds=..., budget=..., round_cost=...)  모든 인자에 기본값이 있다.
+# - impressions_per_round는 한 라운드에 안마다 더하는 노출 수다.
+# - observation의 노출·클릭은 누적값이고, budget_left는 끝난 라운드 비용을 뺀 값이다.
+# - 할인 d%를 고르면 바로 다음 라운드 한 번만 두 안의 실제 클릭률에 (1 + d/100)을 곱한다.
+# - 반환값: {"rounds": [라운드 기록, ...], "winner": "A"|"B", "budget_left": 남은 예산}
+#   라운드 기록: {"round", "discount"(그 라운드에 적용한 할인 %),
+#                 "impressions_a", "clicks_a", "impressions_b", "clicks_b"(누적),
+#                 "result"(ai_action의 반환값)}
+# - 출력: 라운드마다 "[라운드 N]"으로 시작하는 한 줄, 마지막에 "결과 요약" 블록.
+
+PROJECT_DIR = Path(__file__).parent
+COUNT_KEYS = ("impressions_a", "clicks_a", "impressions_b", "clicks_b")
+GO = answer("계속", reason="더 본다")
+
+
+@pytest.fixture
+def scripted_ai(monkeypatch, no_network):
+    """가짜 AI. replies를 앞에서부터 하나씩 돌려주고, 다 쓰면 "계속"이라고 답한다."""
+    class Scripted:
+        def __init__(self):
+            self.replies = []
+            self.calls = 0
+
+        def __call__(self, prompt, system=""):
+            self.calls += 1
+            return self.replies.pop(0) if self.replies else GO
+
+    fake = Scripted()
+    monkeypatch.setattr(agent, "ask_llm", fake)
+    return fake
+
+
+@pytest.fixture
+def seen(monkeypatch):
+    """run_loop가 ai_action에 넘긴 observation을 부른 순서대로 복사해 둔다."""
+    observations = []
+    real = agent.ai_action
+
+    def spy(observation):
+        observations.append(dict(observation))
+        return real(observation)
+
+    monkeypatch.setattr(agent, "ai_action", spy)
+    return observations
+
+
+def counts(record):
+    return {key: record[key] for key in COUNT_KEYS}
+
+
+def round_lines(text):
+    return [line for line in text.splitlines() if line.startswith("[라운드 ")]
+
+
+# 데이터는 한 라운드씩 쌓이고, 클릭은 줄지 않으며 노출을 넘지 않는다
+def test_loop_accumulates_one_round_at_a_time(scripted_ai, seen):
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=4,
+                         budget=100000, round_cost=10000)
+
+    assert [record["round"] for record in out["rounds"]] == [1, 2, 3, 4]
+    previous = dict.fromkeys(COUNT_KEYS, 0)
+    for record in out["rounds"]:
+        for side in ("a", "b"):
+            shown, clicks = "impressions_" + side, "clicks_" + side
+            assert record[shown] == record["round"] * 1000
+            assert 0 <= record[clicks] - previous[clicks] <= 1000
+        previous = counts(record)
+
+
+# 매 라운드마다 observation을 새로 만들고 rule_action을 넣어 ai_action에 넘긴다
+def test_loop_builds_observation_each_round(scripted_ai, seen):
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=3,
+                         budget=100000, round_cost=10000)
+
+    assert len(seen) == scripted_ai.calls == len(out["rounds"]) == 3
+    for observation, record in zip(seen, out["rounds"]):
+        assert counts(observation) == counts(record)
+        assert observation["round"] == record["round"]
+        assert observation["max_rounds"] == 3
+        assert observation["baseline"] == BASELINE
+        assert observation["mde"] == MDE
+        assert observation["round_cost"] == 10000
+        assert observation["budget_left"] == 100000 - record["round"] * 10000
+        without_rule = {k: v for k, v in observation.items() if k != "rule_action"}
+        assert observation["rule_action"] == agent.rule_based_action(without_rule)
+
+
+# 가짜 데이터의 실제 클릭률은 A 2%, B 2.5%다 (기본값)
+def test_loop_default_true_click_rates(scripted_ai):
+    out = agent.run_loop(impressions_per_round=200000, max_rounds=1)
+
+    record = out["rounds"][0]
+    assert record["clicks_a"] / record["impressions_a"] == pytest.approx(0.02, abs=0.0015)
+    assert record["clicks_b"] / record["impressions_b"] == pytest.approx(0.025, abs=0.0015)
+
+
+# seed가 고정이라 몇 번을 돌려도 같은 결과가 나온다. 전역 random 상태에 기대지 않는다
+def test_loop_is_reproducible(scripted_ai, capsys):
+    random.seed(1)
+    first = agent.run_loop()
+    first_text = capsys.readouterr().out
+    random.seed(2)
+    second = agent.run_loop()
+
+    assert first == second
+    assert first_text == capsys.readouterr().out
+
+
+def test_loop_seed_changes_data(scripted_ai):
+    first = agent.run_loop(seed=1, impressions_per_round=5000, max_rounds=3)
+    second = agent.run_loop(seed=2, impressions_per_round=5000, max_rounds=3)
+
+    assert [counts(r) for r in first["rounds"]] != [counts(r) for r in second["rounds"]]
+
+
+# 할인은 바로 다음 라운드 한 번만 반영한다
+def test_loop_applies_discount_to_next_round_only(scripted_ai):
+    scripted_ai.replies = [answer("할인", discount=20)]
+
+    out = agent.run_loop(impressions_per_round=200000, max_rounds=3,
+                         budget=100000, round_cost=10000)
+
+    first, second, third = out["rounds"]
+    assert [first["discount"], second["discount"], third["discount"]] == [0, 20, 0]
+    for side, rate in (("a", 0.02), ("b", 0.025)):
+        shown, clicks = "impressions_" + side, "clicks_" + side
+        boosted = (second[clicks] - first[clicks]) / (second[shown] - first[shown])
+        normal = (third[clicks] - second[clicks]) / (third[shown] - second[shown])
+        assert boosted == pytest.approx(rate * 1.2, abs=0.0015)
+        assert normal == pytest.approx(rate, abs=0.0015)
+
+
+# 연속으로 할인을 고르면 그때마다 다음 라운드에 반영하고, 허용 밖 값은 바꾼 값이 반영된다
+def test_loop_applies_checked_discount(scripted_ai):
+    scripted_ai.replies = [answer("할인", discount=35), answer("할인", discount=5)]
+
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=4)
+
+    assert [record["discount"] for record in out["rounds"]] == [0, 20, 5, 0]
+
+
+# 우승 선언이 통과하면 그 라운드에서 멈춘다
+def test_loop_stops_on_winner(scripted_ai):
+    scripted_ai.replies = [GO, answer("우승 선언", winner="B")]
+
+    out = agent.run_loop(impressions_per_round=100000, max_rounds=10,
+                         budget=100000, round_cost=10000)
+
+    assert len(out["rounds"]) == scripted_ai.calls == 2
+    assert out["rounds"][-1]["result"]["action"] == "우승 선언"
+    assert out["winner"] == "B"
+    assert out["budget_left"] == 80000
+
+
+# 거절된 우승 선언으로는 멈추지 않는다
+def test_loop_continues_after_rejected_declaration(scripted_ai):
+    scripted_ai.replies = [answer("우승 선언", winner="B")]
+
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=3)
+
+    assert out["rounds"][0]["result"]["action"] == "계속"
+    assert out["rounds"][0]["result"]["log"] == "최소 표본 미달"
+    assert len(out["rounds"]) == 3
+
+
+# AI가 무엇을 답하든 최대 라운드 안에 우승 선언으로 끝난다
+@pytest.mark.parametrize("reply", [
+    GO,
+    answer("할인", discount=10),
+    answer("광고 끄기"),
+    "JSON이 아닌 답",
+])
+def test_loop_ends_by_max_rounds(scripted_ai, reply):
+    scripted_ai.replies = [reply] * 20
+
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=5,
+                         budget=1000000, round_cost=10000)
+
+    assert len(out["rounds"]) == 5
+    assert out["rounds"][-1]["result"]["action"] == "우승 선언"
+    assert out["winner"] in ("A", "B")
+
+
+# 예산이 다음 라운드 비용보다 적어지면 거기서 끝난다
+def test_loop_ends_when_budget_runs_out(scripted_ai):
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=10,
+                         budget=35000, round_cost=10000)
+
+    assert len(out["rounds"]) == 3
+    assert out["budget_left"] == 5000
+    assert "예산 부족" in out["rounds"][-1]["result"]["log"]
+
+
+# 라운드마다 숫자, 행동, reason, log를 한 줄로 출력한다
+def test_loop_prints_one_line_per_round(scripted_ai, capsys):
+    scripted_ai.replies = [
+        answer("할인", discount=10, reason="첫 줄\n둘째 줄"),  # 줄바꿈이 있어도 한 줄
+        answer("우승 선언", winner="B", reason="성급한 선언"),    # 거절되어 log가 남는다
+    ]
+
+    out = agent.run_loop(impressions_per_round=1000, max_rounds=3)
+
+    lines = round_lines(capsys.readouterr().out)
+    assert len(lines) == len(out["rounds"]) == 3
+    for line, record in zip(lines, out["rounds"]):
+        assert line.startswith(f"[라운드 {record['round']}]")
+        plain = line.replace(",", "")
+        for key in COUNT_KEYS:
+            assert str(record[key]) in plain
+        result = record["result"]
+        assert result["action"] in line
+        assert " ".join(result["reason"].split()) in line
+        assert f"log: {result['log'] or '없음'}" in line
+    assert "10%" in lines[0]  # 고른 할인 값
+    assert "첫 줄 둘째 줄" in lines[0]
+    assert "log: 최소 표본 미달" in lines[1]
+    assert out["winner"] in lines[2]
+
+
+# 마지막에 결과 요약을 보여 준다
+def test_loop_prints_summary(scripted_ai, capsys):
+    scripted_ai.replies = [answer("우승 선언", winner="B")]
+
+    out = agent.run_loop(impressions_per_round=100000, budget=100000, round_cost=10000)
+
+    text = capsys.readouterr().out
+    assert text.count("결과 요약") == 1
+    assert text.index("[라운드 1]") < text.index("결과 요약")
+    summary = text[text.index("결과 요약"):].replace(",", "")
+    last = out["rounds"][-1]
+    for key in COUNT_KEYS:
+        assert str(last[key]) in summary
+    for side in ("a", "b"):
+        assert f"{last['clicks_' + side] / last['impressions_' + side]:.2%}" in summary
+    assert "우승: B" in summary
+    assert "진행 라운드: 1" in summary
+    assert "남은 예산: 90000" in summary
+
+
+# 키가 없어도 진짜 ask_llm 경로에서 요청 없이 규칙 기반으로 끝까지 돈다
+def test_loop_without_key_runs_to_end(no_network):
+    out = agent.run_loop()
+
+    assert out["rounds"][-1]["result"]["action"] == "우승 선언"
+    assert out["winner"] in ("A", "B")
+    assert all("대체됨(키 없음)" in record["result"]["log"] for record in out["rounds"])
+
+
+# python agent.py로 실행된다. 키를 비워 두면 AI를 부르지 않는다
+def test_agent_script_runs_without_key():
+    env = {**os.environ, "OPENROUTER_API_KEY": "", "PYTHONIOENCODING": "utf-8"}
+
+    done = subprocess.run([sys.executable, "agent.py"], cwd=PROJECT_DIR, env=env,
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+    assert done.returncode == 0, done.stderr
+    assert round_lines(done.stdout)
+    assert "대체됨(키 없음)" in done.stdout
+    assert "결과 요약" in done.stdout

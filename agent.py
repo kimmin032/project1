@@ -1,10 +1,12 @@
 """AI나 규칙으로 행동을 고르고, notes.md의 안전 규칙 표로 검사하는 파일.
 
 observation의 구성은 test_agent.py의 설명과 observe()를 참고한다.
+python agent.py로 실행하면 가짜 데이터로 run_loop()를 돌린다.
 """
 
 import json
 import math
+import random
 import re
 
 from llm_client import LLMKeyError, ask_llm
@@ -18,6 +20,17 @@ DISCOUNT = "할인"
 DISCOUNT_STEPS = (0, 5, 10, 15, 20)
 MAX_REASON_LENGTH = 100
 REPLACED = "대체됨"
+
+# run_loop의 기본값
+SEED = 42
+TRUE_RATE_A = 0.02
+TRUE_RATE_B = 0.025
+BASELINE = 0.02
+MDE = 0.005
+IMPRESSIONS_PER_ROUND = 2000  # 한 라운드에 안마다 더하는 노출 수
+MAX_ROUNDS = 15
+ROUND_COST = 10000  # 원
+BUDGET = MAX_ROUNDS * ROUND_COST
 
 # 답 전체가 ``` 또는 ```json 코드블록 하나로 감싸진 경우
 _CODE_BLOCK = re.compile(r"\A\s*```(?:json)?(.*)```\s*\Z", re.DOTALL | re.IGNORECASE)
@@ -205,3 +218,80 @@ def ai_action(observation):
     if cause:
         result["log"] = result["log"].replace(REPLACED, f"{REPLACED}({cause})", 1)
     return result
+
+
+def _clicks(rng, impressions, rate):
+    """노출마다 rate의 확률로 클릭이 생긴다고 보고 클릭 수를 만든다."""
+    return sum(rng.random() < rate for _ in range(impressions))
+
+
+def _round_line(record):
+    """라운드 하나의 누적 숫자, 행동, 이유, 기록을 한 줄로 만든다."""
+    result = record["result"]
+    action = result["action"]
+    if action == DECLARE:
+        action += f" {result['winner']}"
+    elif action == DISCOUNT:
+        action += f" {result['discount']}%"
+    return (f"[라운드 {record['round']}] "
+            f"A 노출 {record['impressions_a']:,} 클릭 {record['clicks_a']:,} | "
+            f"B 노출 {record['impressions_b']:,} 클릭 {record['clicks_b']:,} | "
+            f"적용 할인 {record['discount']}% | "
+            f"행동: {action} | "
+            f"reason: {' '.join(result['reason'].split())} | "
+            f"log: {result['log'] or '없음'}")
+
+
+def _print_summary(totals, rounds_run, winner, budget_left):
+    print("\n결과 요약")
+    print(f"우승: {winner or '없음'}")
+    print(f"진행 라운드: {rounds_run}")
+    for name, side in (("A", "a"), ("B", "b")):
+        shown, clicks = totals["impressions_" + side], totals["clicks_" + side]
+        rate = f"{clicks / shown:.2%}" if shown else "-"
+        print(f"{name}안: 노출 {shown:,}, 클릭 {clicks:,}, 클릭률 {rate}")
+    print(f"남은 예산: {budget_left:,}원")
+
+
+def run_loop(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
+             impressions_per_round=IMPRESSIONS_PER_ROUND, max_rounds=MAX_ROUNDS,
+             budget=BUDGET, round_cost=ROUND_COST):
+    """가짜 데이터를 라운드마다 쌓으며 ai_action으로 행동을 정한다. 우승 선언이 나오면 멈춘다.
+
+    할인 d%를 고르면 바로 다음 라운드 한 번만 두 안의 실제 클릭률에 (1 + d/100)을 곱한다.
+    반환값은 {"rounds": 라운드 기록 목록, "winner": "A"|"B"|None, "budget_left": 남은 예산}.
+    winner가 None인 것은 한 라운드도 돌 수 없었던 경우뿐이다.
+    """
+    rng = random.Random(seed)
+    totals = {"impressions_a": 0, "clicks_a": 0, "impressions_b": 0, "clicks_b": 0}
+    rounds, winner, discount, budget_left = [], None, 0, budget
+
+    while winner is None and len(rounds) < max_rounds and budget_left >= round_cost:
+        for side, rate in (("a", true_rate_a), ("b", true_rate_b)):
+            totals["impressions_" + side] += impressions_per_round
+            totals["clicks_" + side] += _clicks(rng, impressions_per_round,
+                                                rate * (1 + discount / 100))
+        budget_left -= round_cost
+
+        observation = {
+            **totals,
+            "baseline": BASELINE, "mde": MDE,
+            "round": len(rounds) + 1, "max_rounds": max_rounds,
+            "budget_left": budget_left, "round_cost": round_cost,
+        }
+        observation["rule_action"] = rule_based_action(observation)
+        result = ai_action(observation)
+
+        record = {"round": observation["round"], "discount": discount, **totals, "result": result}
+        rounds.append(record)
+        print(_round_line(record), flush=True)
+
+        discount = result.get("discount", 0)
+        winner = result.get("winner")
+
+    _print_summary(totals, len(rounds), winner, budget_left)
+    return {"rounds": rounds, "winner": winner, "budget_left": budget_left}
+
+
+if __name__ == "__main__":
+    run_loop()
