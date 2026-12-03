@@ -150,6 +150,11 @@ def empty_html() -> str:
     ).format(icon("chiicawa", 48))
 
 
+def slot_html(title: str) -> str:
+    """아직 만들지 않은 영역의 자리 표시. title은 고정 문구만 넣는다."""
+    return '<div class="cute-empty">{}<br>준비 중이에요</div>'.format(title)
+
+
 _STAR = (
     "%3Csvg xmlns='http://www.w3.org/2000/svg' width='90' height='90'%3E"
     "%3Ctext x='62' y='26' font-size='16' fill='%23c9e59a'%3E%E2%98%85%3C/text%3E"
@@ -287,6 +292,13 @@ CSS = """
 .cute-empty {
   background: var(--cream); border: 3px dashed #ffa6c9; border-radius: 14px; padding: 2rem 1rem;
   text-align: center; font-family: 'Jua', 'Gowun Dodum', sans-serif; font-size: 1.3rem; color: var(--pink);
+}
+
+/* 에이전트 실행 영역 */
+.st-key-agent_result [data-testid="stText"] {
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 1.05rem; color: var(--brown);
+  font-family: 'Gowun Dodum', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
+  background: #fff; border: 2px solid #b7dd8a; border-radius: 10px; padding: .6rem .8rem;
 }
 </style>
 """.replace("__STAR__", _STAR)

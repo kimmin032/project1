@@ -228,16 +228,11 @@ def _clicks(rng, impressions, rate):
 def _round_line(record):
     """라운드 하나의 누적 숫자, 행동, 이유, 기록을 한 줄로 만든다."""
     result = record["result"]
-    action = result["action"]
-    if action == DECLARE:
-        action += f" {result['winner']}"
-    elif action == DISCOUNT:
-        action += f" {result['discount']}%"
     return (f"[라운드 {record['round']}] "
             f"A 노출 {record['impressions_a']:,} 클릭 {record['clicks_a']:,} | "
             f"B 노출 {record['impressions_b']:,} 클릭 {record['clicks_b']:,} | "
             f"적용 할인 {record['discount']}% | "
-            f"행동: {action} | "
+            f"행동: {action_label(result)} | "
             f"reason: {' '.join(result['reason'].split())} | "
             f"log: {result['log'] or '없음'}")
 
@@ -253,20 +248,20 @@ def _print_summary(totals, rounds_run, winner, budget_left):
     print(f"남은 예산: {budget_left:,}원")
 
 
-def run_loop(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
-             impressions_per_round=IMPRESSIONS_PER_ROUND, max_rounds=MAX_ROUNDS,
-             budget=BUDGET, round_cost=ROUND_COST):
-    """가짜 데이터를 라운드마다 쌓으며 ai_action으로 행동을 정한다. 우승 선언이 나오면 멈춘다.
+def iter_rounds(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
+                impressions_per_round=IMPRESSIONS_PER_ROUND, max_rounds=MAX_ROUNDS,
+                budget=BUDGET, round_cost=ROUND_COST):
+    """가짜 데이터를 라운드마다 쌓으며 ai_action으로 행동을 정하고, 라운드 기록을 하나씩 넘겨준다.
 
+    우승 선언이 나오면 멈춘다. 아무것도 출력하지 않는다.
     할인 d%를 고르면 바로 다음 라운드 한 번만 두 안의 실제 클릭률에 (1 + d/100)을 곱한다.
-    반환값은 {"rounds": 라운드 기록 목록, "winner": "A"|"B"|None, "budget_left": 남은 예산}.
-    winner가 None인 것은 한 라운드도 돌 수 없었던 경우뿐이다.
     """
     rng = random.Random(seed)
     totals = {"impressions_a": 0, "clicks_a": 0, "impressions_b": 0, "clicks_b": 0}
-    rounds, winner, discount, budget_left = [], None, 0, budget
+    number, discount, budget_left = 0, 0, budget
 
-    while winner is None and len(rounds) < max_rounds and budget_left >= round_cost:
+    while number < max_rounds and budget_left >= round_cost:
+        number += 1
         for side, rate in (("a", true_rate_a), ("b", true_rate_b)):
             totals["impressions_" + side] += impressions_per_round
             totals["clicks_" + side] += _clicks(rng, impressions_per_round,
@@ -276,19 +271,46 @@ def run_loop(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
         observation = {
             **totals,
             "baseline": BASELINE, "mde": MDE,
-            "round": len(rounds) + 1, "max_rounds": max_rounds,
+            "round": number, "max_rounds": max_rounds,
             "budget_left": budget_left, "round_cost": round_cost,
         }
         observation["rule_action"] = rule_based_action(observation)
         result = ai_action(observation)
 
-        record = {"round": observation["round"], "discount": discount, **totals, "result": result}
+        yield {"round": number, "discount": discount, **totals, "result": result}
+
+        if "winner" in result:
+            return
+        discount = result.get("discount", 0)
+
+
+def action_label(result):
+    """행동을 "우승 선언 B", "할인 10%"처럼 한 덩어리 글자로 만든다."""
+    if result["action"] == DECLARE:
+        return f"{DECLARE} {result['winner']}"
+    if result["action"] == DISCOUNT:
+        return f"{DISCOUNT} {result['discount']}%"
+    return result["action"]
+
+
+def run_loop(seed=SEED, true_rate_a=TRUE_RATE_A, true_rate_b=TRUE_RATE_B,
+             impressions_per_round=IMPRESSIONS_PER_ROUND, max_rounds=MAX_ROUNDS,
+             budget=BUDGET, round_cost=ROUND_COST):
+    """iter_rounds를 끝까지 돌리며 라운드마다 한 줄씩, 마지막에 결과 요약을 출력한다.
+
+    반환값은 {"rounds": 라운드 기록 목록, "winner": "A"|"B"|None, "budget_left": 남은 예산}.
+    winner가 None인 것은 한 라운드도 돌 수 없었던 경우뿐이다.
+    """
+    rounds = []
+    for record in iter_rounds(seed, true_rate_a, true_rate_b, impressions_per_round,
+                              max_rounds, budget, round_cost):
         rounds.append(record)
         print(_round_line(record), flush=True)
 
-        discount = result.get("discount", 0)
-        winner = result.get("winner")
-
+    totals = rounds[-1] if rounds else dict.fromkeys(
+        ("impressions_a", "clicks_a", "impressions_b", "clicks_b"), 0)
+    winner = rounds[-1]["result"].get("winner") if rounds else None
+    budget_left = budget - round_cost * len(rounds)
     _print_summary(totals, len(rounds), winner, budget_left)
     return {"rounds": rounds, "winner": winner, "budget_left": budget_left}
 

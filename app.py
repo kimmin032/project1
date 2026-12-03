@@ -5,6 +5,7 @@
 
 import streamlit as st
 
+import agent_view
 from generator import generate
 from prompts import CHANNEL_LABELS, FRAMEWORK_SHORT, FRAMEWORKS, NO_PERSONA, PERSONAS
 from style import CSS, band, banner_html, deco_html, empty_html, ribbon_divider
@@ -88,6 +89,9 @@ with right:
             st.markdown("**B안**: {}".format(result["b"]["hypothesis"]))
 
 st.markdown(ribbon_divider(), unsafe_allow_html=True)
+
+# 에이전트 실행 영역 (화면은 agent_view.py)
+agent_view.render()
 
 # 양옆 여백 장식(화면에 고정). 그림이 하나도 없으면 아무것도 그리지 않는다.
 decoration = deco_html()

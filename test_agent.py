@@ -1034,3 +1034,33 @@ def test_agent_script_runs_without_key():
     assert round_lines(done.stdout)
     assert "대체됨(키 없음)" in done.stdout
     assert "결과 요약" in done.stdout
+
+
+# ── iter_rounds(): run_loop의 반복을 라운드 하나씩 넘겨준다 (화면용) ──
+
+# 다음 라운드를 달라고 할 때만 AI를 부르고, 아무것도 출력하지 않는다
+def test_iter_rounds_yields_one_round_at_a_time(scripted_ai, capsys):
+    rounds = agent.iter_rounds(impressions_per_round=1000, max_rounds=3)
+    assert scripted_ai.calls == 0
+
+    first = next(rounds)
+    assert (first["round"], scripted_ai.calls) == (1, 1)
+
+    second = next(rounds)
+    assert (second["round"], scripted_ai.calls) == (2, 2)
+    assert capsys.readouterr().out == ""
+
+
+# run_loop와 같은 인자면 같은 라운드 기록이 나온다
+def test_iter_rounds_matches_run_loop(scripted_ai):
+    replies = [answer("할인", discount=20), GO, answer("우승 선언", winner="B")]
+    scripted_ai.replies = list(replies)
+    yielded = list(agent.iter_rounds(impressions_per_round=100000, max_rounds=5))
+    scripted_ai.replies = list(replies)
+
+    assert yielded == agent.run_loop(impressions_per_round=100000, max_rounds=5)["rounds"]
+
+
+def test_iter_rounds_yields_nothing_without_budget(scripted_ai):
+    assert list(agent.iter_rounds(budget=9999, round_cost=10000)) == []
+    assert scripted_ai.calls == 0
