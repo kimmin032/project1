@@ -1,4 +1,4 @@
-"""app.py 아래쪽의 "에이전트 실행" 영역. 실험 진행은 agent.py가 맡고, 여기는 화면만 그린다.
+"""app.py의 에이전트 실험·대결 탭과 문구 후기 영역. 실험 진행은 agent.py가 맡고, 여기는 화면만 그린다.
 
 AI가 쓴 글(reason)은 HTML·마크다운으로 해석되지 않도록 st.text로만 출력한다.
 """
@@ -13,11 +13,11 @@ import agent
 import duel
 import reviews
 from stats import compare
-from style import band, empty_reviews_html, ribbon_divider
+from style import band, empty_reviews_html, result_face_html, waiting_html
 
 SIDES = (("A안", "a"), ("B안", "b"))
-LINE_COLORS = ["#ff6fa5", "#8cc152"]  # A안 분홍, B안 연두
-DUEL_COLORS = ["#ffb347", "#ff6fa5", "#8cc152"]  # 사람, 에이전트, 50:50
+LINE_COLORS = ["#6b3a14", "#6ec1ea"]  # A안 진갈색, B안 하늘색
+DUEL_COLORS = ["#e3a23c", "#6b3a14", "#6ec1ea"]  # 사람, 에이전트, 50:50
 FORCED_LOGS = ("예산 부족", "최대 라운드 도달")  # agent.check_action이 강제 선언에 남기는 기록
 
 
@@ -54,7 +54,7 @@ def _draw_progress(rounds):
     st.altair_chart(_rate_chart(rounds), use_container_width=True)
 
     with st.container():
-        st.markdown(band("결정 기록", "green", "kani"), unsafe_allow_html=True)
+        st.markdown(band("결정 기록", "green"), unsafe_allow_html=True)
         for record in rounds:
             _draw_decision(record)
 
@@ -89,7 +89,8 @@ def _draw_card(rounds):
     forced = any(word in (result["log"] or "") for word in FORCED_LOGS)
 
     with st.container():
-        st.markdown(band("최종 결과", "pink", "hachi"), unsafe_allow_html=True)
+        st.markdown(band("최종 결과", "pink"), unsafe_allow_html=True)
+        st.markdown(result_face_html(stats["verdict"] == agent.UNKNOWN), unsafe_allow_html=True)
         if forced:
             if stats["verdict"] == agent.UNKNOWN:
                 st.warning("예산이나 라운드 제한으로 끝났습니다. 통계적으로 확인된 우승이 아니라 현재 1등입니다.")
@@ -151,9 +152,9 @@ def _draw_duel_result(data):
 
 
 def _render_duel(budget, impressions, max_rounds, price, margin):
-    """사람이 고른 안·할인과 에이전트, 50:50을 같은 예산과 seed로 비교한다. 입력값은 위의 것을 쓴다."""
-    st.markdown(band("대결 영역", "green", "woosagi"), unsafe_allow_html=True)
-    st.caption("위의 예산·노출·최대 라운드와 같은 seed({})로 세 방식을 비교합니다.".format(agent.SEED))
+    """사람이 고른 안·할인과 에이전트, 50:50을 같은 예산과 seed로 비교한다. 입력값은 에이전트 실험 탭의 것을 쓴다."""
+    st.markdown(band("대결 영역", "green"), unsafe_allow_html=True)
+    st.caption("에이전트 실험 탭의 예산·노출·최대 라운드와 같은 seed({})로 세 방식을 비교합니다.".format(agent.SEED))
     col_side, col_discount = st.columns(2)
     with col_side:
         choice = st.radio("내가 고를 안", ["A", "B"], format_func="{}안".format,
@@ -183,6 +184,8 @@ def _render_duel(budget, impressions, max_rounds, price, margin):
 
     if "duel_data" in st.session_state:
         _draw_duel_result(st.session_state["duel_data"])
+    else:
+        st.markdown(waiting_html("대결 시작 버튼을 눌러 주세요"), unsafe_allow_html=True)
 
 
 def _render_reviews():
@@ -192,7 +195,7 @@ def _render_reviews():
         st.markdown(empty_reviews_html(), unsafe_allow_html=True)
         return
 
-    st.markdown(band("후기 말풍선", "pink", "chiicawa"), unsafe_allow_html=True)
+    st.markdown(band("후기 말풍선", "pink"), unsafe_allow_html=True)
     st.caption("가상 고객의 후기입니다. 실제 고객 반응이 아니며 클릭 숫자에 반영되지 않습니다.")
     with st.spinner("가상 고객의 후기를 받는 중..."):
         sides = [(name, json.loads(reviews.get_reviews(result[key]["copy"]))["reviews"])
@@ -209,57 +212,62 @@ def _render_reviews():
                     st.text(item["review"])
 
 
-def render():
-    st.markdown(band("에이전트 실행", "pink", "laco"), unsafe_allow_html=True)
-    st.caption("가짜 데이터로 A/B 테스트를 라운드마다 진행합니다. 위에서 만든 문구와는 연결되지 않습니다.")
+def render(tab_agent, tab_duel, tab_review):
+    with tab_agent:
+        st.markdown(band("에이전트 실행", "pink"), unsafe_allow_html=True)
+        st.caption("가짜 데이터로 A/B 테스트를 라운드마다 진행합니다. 문구 생성기 탭의 문구와는 연결되지 않습니다.")
 
-    with st.container(key="agent_inputs"):
-        col_budget, col_shown = st.columns(2)
-        with col_budget:
-            budget = st.number_input("예산 (원)", min_value=0, value=agent.BUDGET,
-                                     step=agent.ROUND_COST, key="agent_budget")
-        with col_shown:
-            impressions = st.number_input("라운드당 노출 (안별)", min_value=100, max_value=20000,
-                                          value=agent.IMPRESSIONS_PER_ROUND, step=100,
-                                          key="agent_impressions")
-        st.caption("라운드 비용은 {:,}원으로 고정입니다.".format(agent.ROUND_COST))
-        with st.expander("세부 설정", expanded=False):
-            max_rounds = st.number_input("최대 라운드", min_value=1, max_value=30,
-                                         value=agent.MAX_ROUNDS, step=1, key="agent_max_rounds")
-            price = st.number_input("가격 (원)", min_value=100, value=duel.PRICE, step=1000,
-                                    key="agent_price")
-            margin = st.number_input("마진 (%)", min_value=0, max_value=100, value=duel.MARGIN,
-                                     step=1, key="agent_margin")
-            st.caption("가격과 마진은 AI의 판단과 대결의 이익 계산에 씁니다.")
-        clicked = st.button("에이전트 실행", type="primary", key="agent_run")
+        with st.container(key="agent_inputs"):
+            col_budget, col_shown = st.columns(2)
+            with col_budget:
+                budget = st.number_input("예산 (원)", min_value=0, value=agent.BUDGET,
+                                         step=agent.ROUND_COST, key="agent_budget")
+            with col_shown:
+                impressions = st.number_input("라운드당 노출 (안별)", min_value=100, max_value=20000,
+                                              value=agent.IMPRESSIONS_PER_ROUND, step=100,
+                                              key="agent_impressions")
+            st.caption("라운드 비용은 {:,}원으로 고정입니다.".format(agent.ROUND_COST))
+            with st.expander("세부 설정", expanded=False):
+                max_rounds = st.number_input("최대 라운드", min_value=1, max_value=30,
+                                             value=agent.MAX_ROUNDS, step=1, key="agent_max_rounds")
+                price = st.number_input("가격 (원)", min_value=100, value=duel.PRICE, step=1000,
+                                        key="agent_price")
+                margin = st.number_input("마진 (%)", min_value=0, max_value=100, value=duel.MARGIN,
+                                         step=1, key="agent_margin")
+                st.caption("가격과 마진은 AI의 판단과 대결의 이익 계산에 씁니다.")
+            clicked = st.button("에이전트 실행", type="primary", key="agent_run")
 
-    with st.container(key="agent_duel"):
-        _render_duel(budget, impressions, max_rounds, price, margin)
+    with tab_duel:
+        with st.container(key="agent_duel"):
+            _render_duel(budget, impressions, max_rounds, price, margin)
 
-    # key는 라운드마다 다시 그리는 부분의 바깥에 한 번만 붙인다 (같은 key를 두 번 만들면 오류)
-    with st.container(key="agent_result"):
-        area = st.empty()
-    if clicked:
-        if budget < agent.ROUND_COST:
-            st.session_state.pop("agent_data", None)
-            st.warning("예산이 한 라운드 비용 {:,}원보다 적어 실행할 수 없습니다.".format(agent.ROUND_COST))
+    with tab_agent:
+        # key는 라운드마다 다시 그리는 부분의 바깥에 한 번만 붙인다 (같은 key를 두 번 만들면 오류)
+        with st.container(key="agent_result"):
+            area = st.empty()
+        if clicked:
+            if budget < agent.ROUND_COST:
+                st.session_state.pop("agent_data", None)
+                st.warning("예산이 한 라운드 비용 {:,}원보다 적어 실행할 수 없습니다.".format(agent.ROUND_COST))
+            else:
+                # 라운드마다 session_state에 쌓아 두면, 도중에 끊겨도 기록이 남는다
+                data = st.session_state["agent_data"] = {"rounds": [], "done": False}
+                with st.spinner("에이전트가 실험을 진행하는 중... (다른 버튼을 누르면 중단됩니다)"):
+                    for record in agent.iter_rounds(impressions_per_round=int(impressions),
+                                                    max_rounds=int(max_rounds), budget=int(budget),
+                                                    price=int(price), margin=int(margin)):
+                        data["rounds"].append(record)
+                        with area.container():
+                            _draw_all(data, running=True)
+                data["done"] = True
+
+        data = st.session_state.get("agent_data")
+        if data:
+            with area.container():
+                _draw_all(data)
         else:
-            # 라운드마다 session_state에 쌓아 두면, 도중에 끊겨도 기록이 남는다
-            data = st.session_state["agent_data"] = {"rounds": [], "done": False}
-            with st.spinner("에이전트가 실험을 진행하는 중... (다른 버튼을 누르면 중단됩니다)"):
-                for record in agent.iter_rounds(impressions_per_round=int(impressions),
-                                                max_rounds=int(max_rounds), budget=int(budget),
-                                                price=int(price), margin=int(margin)):
-                    data["rounds"].append(record)
-                    with area.container():
-                        _draw_all(data, running=True)
-            data["done"] = True
+            area.markdown(waiting_html("에이전트 실행 버튼을 눌러 주세요"), unsafe_allow_html=True)
 
-    data = st.session_state.get("agent_data")
-    if data:
-        with area.container():
-            _draw_all(data)
-
-    with st.container(key="agent_review"):
-        _render_reviews()
-    st.markdown(ribbon_divider(), unsafe_allow_html=True)
+    with tab_review:
+        with st.container(key="agent_review"):
+            _render_reviews()

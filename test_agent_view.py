@@ -135,7 +135,7 @@ def test_chart_axes(ai, charts):
     assert (encoding["y"]["field"], encoding["y"]["type"]) == ("클릭률", "quantitative")
     assert encoding["y"]["title"] == "클릭률 (%)"
     assert encoding["color"]["scale"] == {"domain": ["A안", "B안"],
-                                          "range": ["#ff6fa5", "#8cc152"]}
+                                          "range": ["#6b3a14", "#6ec1ea"]}
     # 라운드 번호는 정수라서 10라운드가 2라운드보다 뒤에 온다
     assert chart.data["라운드"].dtype.kind == "i"
     last = chart.data.iloc[-1]

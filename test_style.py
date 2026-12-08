@@ -19,7 +19,7 @@ def test_missing_images_fall_back_to_emoji(images):
     assert style.EMOJI["hachi"] in style.icon("hachi")
     assert style.EMOJI["sisa"] in style.sticker("sisa")
     assert "<img" not in style.banner_html()
-    assert "A/B 마케팅 문구 생성기" in style.banner_html()  # 제목은 그림 없이도 나온다
+    assert "A/B 테스트 마케팅 에이전트" in style.banner_html()  # 제목은 그림 없이도 나온다
 
 
 def test_unknown_name_gets_default_emoji(images):
